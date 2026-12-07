@@ -183,7 +183,7 @@ function App() {
             <div className="overview-top">
               <section className="activity-card">
                 <div className="section-heading">
-                  <div><span className="section-kicker">FIELD ACTIVITY</span><h2>Wildlife activity</h2></div>
+                  <div><span className="section-kicker">FIELD ACTIVITY</span><h2>Activity</h2></div>
                   <span className="period-chip">Last 7 days</span>
                 </div>
                 <div className="activity-summary"><strong>{overview.lastSevenScans}</strong><span>images analyzed in the last 7 days</span></div>
@@ -192,7 +192,7 @@ function App() {
               </section>
               <section className="species-overview">
                 <div className="section-heading">
-                  <div><span className="section-kicker">YOUR OBSERVATIONS</span><h2>Species spotted</h2></div>
+                  <div><span className="section-kicker">YOUR OBSERVATIONS</span><h2>Spotted</h2></div>
                   <button className="text-button" type="button" onClick={() => changeTab('history')}>View scans <ChevronRight size={14}/></button>
                 </div>
                 <div className="species-tiles">
@@ -208,7 +208,7 @@ function App() {
                     );
                   })}
                 </div>
-                <div className="species-footnote"><Leaf size={14}/><span>{overview.taxa} unique taxa identified across your scans</span></div>
+                <div className="species-footnote"><Leaf size={14}/><span>{overview.taxa} unique types identified across your scans</span></div>
               </section>
             </div>
             <div className="overview-bottom">
