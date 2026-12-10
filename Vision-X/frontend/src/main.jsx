@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import axios from 'axios';
-import { Activity, ArrowRight, ChevronDown, ChevronRight, ChevronUp, Clock3, History, Image, Leaf, MapPin, MessageCircle, PawPrint, Sparkles, Upload } from 'lucide-react';
+import { Activity, ArrowRight, Camera, ChevronDown, ChevronRight, ChevronUp, Clock3, History, Image, Leaf, MapPin, MessageCircle, PawPrint, Play, Sparkles, Square, Upload, Video } from 'lucide-react';
 import './style.css';
 import './target-prompt.css';
 
@@ -151,7 +151,7 @@ function App() {
             <span className="brand-label"><b>Vision X</b><small>WILDLIFE IMAGE ID</small></span>
           </button>
           <nav aria-label="Main navigation">
-          {[['overview', 'Overview', Activity], ['identify', 'Identify species', Image], ['history', 'Recent scans', History]].map(([id, label, Icon]) =>
+          {[['overview', 'Overview', Activity], ['identify', 'Identify species', Image], ['track', 'Track video', Video], ['history', 'Recent scans', History]].map(([id, label, Icon]) =>
             <button key={id} type="button" className={tab === id ? 'active' : ''} onClick={() => changeTab(id)} title={label} aria-label={label} aria-current={tab === id ? 'page' : undefined}>
               <Icon size={19}/><span className="nav-label">{label}</span>
             </button>
@@ -167,8 +167,8 @@ function App() {
           <header className="page-header">
             <div>
               <p className="eyebrow">CAMERA-TRAP WILDLIFE IDENTIFICATION</p>
-              <h1>{tab === 'overview' ? 'Overview' : tab === 'identify' ? 'Identify a species' : 'Recent scans'}</h1>
-              <p className="header-subtitle">{tab === 'overview' ? 'A clear view of your latest wildlife observations.' : tab === 'identify' ? 'Upload an image to detect and identify wildlife.' : 'Review your saved identifications and results.'}</p>
+              <h1>{tab === 'overview' ? 'Overview' : tab === 'identify' ? 'Identify a species' : tab === 'track' ? 'Track a video' : 'Recent scans'}</h1>
+              <p className="header-subtitle">{tab === 'overview' ? 'A clear view of your latest wildlife observations.' : tab === 'identify' ? 'Upload an image to detect and identify wildlife.' : tab === 'track' ? 'Follow animals, people, and vehicles through video frames.' : 'Review your saved identifications and results.'}</p>
             </div>
             <div className="header-actions">
               <span className="model-status" title={health.model_name || 'Google SpeciesNet'}>
@@ -269,6 +269,8 @@ function App() {
           {result && <SpeciesResult key={result.id || result.filename} result={result}/>}
           </section>}
 
+          {tab === 'track' && <TrackingPanel/>}
+
           {tab === 'history' && <section className="panel recent-panel history-panel">
           <div className="section-heading"><div><h3>Recent scans</h3><p className="muted">Saved locally on this computer</p></div></div>
           {history.length
@@ -282,6 +284,528 @@ function App() {
       </div>
     </div>
   );
+}
+
+function TrackingPanel() {
+  const [mode, setMode] = useState('upload');
+  const [videoFile, setVideoFile] = useState(null);
+  const [videoUrl, setVideoUrl] = useState('');
+  const [running, setRunning] = useState(false);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isPrepared, setIsPrepared] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState({ completed: 0, total: 0 });
+  const [preparedFrames, setPreparedFrames] = useState([]);
+  const [error, setError] = useState('');
+  const [detections, setDetections] = useState([]);
+  const [frameCount, setFrameCount] = useState(0);
+  const [lastFrameSeconds, setLastFrameSeconds] = useState(0);
+  const [modelVersion, setModelVersion] = useState('');
+  const [aspectRatio, setAspectRatio] = useState('16 / 9');
+  const [stageSize, setStageSize] = useState({ width: 960, height: 540 });
+  const panelRef = useRef(null);
+  const videoRef = useRef(null);
+  const trackingBoxRefs = useRef(new Map());
+  const streamRef = useRef(null);
+  const sessionRef = useRef(0);
+  const tracksRef = useRef([]);
+  const nextTrackIdRef = useRef(1);
+
+  useEffect(() => {
+    if (!videoFile) {
+      setVideoUrl('');
+      return undefined;
+    }
+    const url = URL.createObjectURL(videoFile);
+    setVideoUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [videoFile]);
+
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return undefined;
+    const resizeStage = () => {
+      const [ratioWidth, ratioHeight] = aspectRatio.split('/').map(Number);
+      const ratio = ratioWidth / ratioHeight || 16 / 9;
+      const maxWidth = Math.max(120, Math.min(panel.clientWidth - 44, 1100));
+      const maxHeight = Math.max(180, Math.min(window.innerHeight * 0.56, 560));
+      const width = Math.round(Math.min(maxWidth, maxHeight * ratio));
+      const height = Math.round(width / ratio);
+      setStageSize((previous) => (
+        previous.width === width && previous.height === height
+          ? previous
+          : { width, height }
+      ));
+    };
+    const observer = new ResizeObserver(resizeStage);
+    observer.observe(panel);
+    window.addEventListener('resize', resizeStage);
+    resizeStage();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', resizeStage);
+    };
+  }, [aspectRatio]);
+
+  useEffect(() => () => {
+    sessionRef.current += 1;
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
+
+  useEffect(() => {
+    if (!running) return undefined;
+    let animationFrame;
+    const updateBoxes = () => {
+      const currentTime = videoRef.current?.currentTime || 0;
+      let beforeFrame = null;
+      let afterFrame = null;
+      let interpolation = 0;
+      if (mode === 'upload' && isPrepared && preparedFrames.length) {
+        let low = 0;
+        let high = preparedFrames.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (preparedFrames[middle].time <= currentTime) low = middle + 1;
+          else high = middle;
+        }
+        beforeFrame = preparedFrames[Math.max(0, low - 1)];
+        afterFrame = preparedFrames[Math.min(preparedFrames.length - 1, low)];
+        const timeSpan = afterFrame.time - beforeFrame.time;
+        interpolation = timeSpan > 0
+          ? Math.max(0, Math.min(1, (currentTime - beforeFrame.time) / timeSpan))
+          : 0;
+      }
+
+      detections.forEach((detection) => {
+        const element = trackingBoxRefs.current.get(detection.track_id);
+        if (!element) return;
+        let box = detection.bbox;
+        if (mode === 'upload' && isPrepared) {
+          const before = beforeFrame?.detections.find((item) => item.track_id === detection.track_id);
+          const after = afterFrame?.detections.find((item) => item.track_id === detection.track_id);
+          if (!before && !after) {
+            element.style.display = 'none';
+            return;
+          }
+          element.style.display = '';
+          if (before && after) {
+            box = before.bbox.map((value, index) => (
+              value + (after.bbox[index] - value) * interpolation
+            ));
+          } else {
+            box = (before || after).bbox;
+          }
+        } else {
+          const elapsed = Math.min(
+            Math.max(1.25, lastFrameSeconds * 1.25),
+            Math.max(0, currentTime - detection.sample_time)
+          );
+          box = detection.bbox.map((value, index) => {
+            if (index > 1) return value;
+            const movement = Math.max(
+              -0.3,
+              Math.min(0.3, detection.track_velocity[index] * elapsed)
+            );
+            return value + movement;
+          });
+        }
+        const [x, y, width, height] = box;
+        const left = Math.max(0, Math.min(1, x));
+        const top = Math.max(0, Math.min(1, y));
+        element.style.left = `${left * 100}%`;
+        element.style.top = `${top * 100}%`;
+        element.style.width = `${Math.max(0, Math.min(1 - left, width)) * 100}%`;
+        element.style.height = `${Math.max(0, Math.min(1 - top, height)) * 100}%`;
+      });
+      animationFrame = window.requestAnimationFrame(updateBoxes);
+    };
+    animationFrame = window.requestAnimationFrame(updateBoxes);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [detections, isPrepared, lastFrameSeconds, mode, preparedFrames, running]);
+
+  const stopTracking = () => {
+    sessionRef.current += 1;
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
+    }
+    setRunning(false);
+    setIsAnalyzing(false);
+  };
+
+  const analyzeUploadedVideo = async (video, session) => {
+    setRunning(true);
+    setIsAnalyzing(true);
+    setIsPrepared(false);
+    setPreparedFrames([]);
+    setDetections([]);
+    tracksRef.current = [];
+    nextTrackIdRef.current = 1;
+    video.pause();
+
+    try {
+      if (!Number.isFinite(video.duration) || video.duration <= 0) {
+        throw new Error('This video has no readable duration.');
+      }
+      const sampleTimes = [];
+      for (let time = 0; time < video.duration; time += 1) sampleTimes.push(time);
+      if (!sampleTimes.length || video.duration - sampleTimes[sampleTimes.length - 1] > 0.5) {
+        sampleTimes.push(Math.max(0, video.duration - 0.01));
+      }
+      setAnalysisProgress({ completed: 0, total: sampleTimes.length });
+
+      const frames = [];
+      for (const [index, time] of sampleTimes.entries()) {
+        if (sessionRef.current !== session) return;
+        await seekVideoTo(video, time);
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        if (!canvas.width || !canvas.height) {
+          throw new Error('Could not decode a frame from this video.');
+        }
+        const context = canvas.getContext('2d');
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+        if (!blob) throw new Error('Could not capture a video frame.');
+        const form = new FormData();
+        form.append('file', blob, 'frame.jpg');
+        form.append('identify_animals', 'true');
+        const inferenceStarted = performance.now();
+        const response = await axios.post(API + '/species/frame', form, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+          timeout: 1800000
+        });
+        if (sessionRef.current !== session) return;
+        setLastFrameSeconds((performance.now() - inferenceStarted) / 1000);
+        const tracked = attachTrackIds(
+          response.data.detections || [],
+          tracksRef,
+          nextTrackIdRef,
+          time
+        );
+        frames.push({ time, detections: tracked });
+        setFrameCount(index + 1);
+        setAnalysisProgress({ completed: index + 1, total: sampleTimes.length });
+        setModelVersion(response.data.model_version || '');
+      }
+
+      if (sessionRef.current !== session) return;
+      const uniqueTracks = new Map();
+      frames.forEach((frame) => frame.detections.forEach((detection) => {
+        if (!uniqueTracks.has(detection.track_id)) uniqueTracks.set(detection.track_id, detection);
+      }));
+      setPreparedFrames(frames);
+      setDetections([...uniqueTracks.values()]);
+      setIsPrepared(true);
+      setIsAnalyzing(false);
+      await seekVideoTo(video, 0);
+      if (sessionRef.current === session) {
+        await video.play();
+        setRunning(true);
+      }
+    } catch (requestError) {
+      if (sessionRef.current === session) {
+        const response = requestError.response?.data;
+        setError(response?.error
+          ? `${response.error}${response.details ? `: ${response.details}` : ''}`
+          : requestError.message);
+      }
+    } finally {
+      if (sessionRef.current === session) {
+        setIsAnalyzing(false);
+        if (!video || video.paused) setRunning(false);
+      }
+    }
+  };
+
+  const startLiveTracking = async (video, session) => {
+    setRunning(true);
+    setIsPrepared(false);
+    setPreparedFrames([]);
+    setDetections([]);
+    tracksRef.current = [];
+    nextTrackIdRef.current = 1;
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Live camera access is not available in this browser.');
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      if (sessionRef.current !== session) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
+      video.srcObject = stream;
+      await video.play();
+
+      while (sessionRef.current === session) {
+        if (video.readyState >= 2) {
+          const sampleTime = video.currentTime;
+          const canvas = document.createElement('canvas');
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          if (canvas.width && canvas.height) {
+            const context = canvas.getContext('2d');
+            context.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+            if (!blob) throw new Error('Could not capture a camera frame.');
+            const form = new FormData();
+            form.append('file', blob, 'frame.jpg');
+            form.append('identify_animals', 'true');
+            const inferenceStarted = performance.now();
+            const response = await axios.post(API + '/species/frame', form, {
+              headers: { 'Content-Type': 'multipart/form-data' },
+              timeout: 1800000
+            });
+            if (sessionRef.current !== session) break;
+            setLastFrameSeconds((performance.now() - inferenceStarted) / 1000);
+            setDetections(attachTrackIds(
+              response.data.detections || [],
+              tracksRef,
+              nextTrackIdRef,
+              sampleTime
+            ));
+            setModelVersion(response.data.model_version || '');
+            setFrameCount((count) => count + 1);
+          }
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+    } catch (requestError) {
+      if (sessionRef.current === session) {
+        const response = requestError.response?.data;
+        setError(response?.error
+          ? `${response.error}${response.details ? `: ${response.details}` : ''}`
+          : requestError.message);
+      }
+    } finally {
+      if (sessionRef.current === session) {
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        if (video.srcObject) video.srcObject = null;
+        setRunning(false);
+      }
+    }
+  };
+
+  const startTracking = async () => {
+    const video = videoRef.current;
+    if (!video || (mode === 'upload' && !videoFile)) return;
+
+    setError('');
+    const session = ++sessionRef.current;
+
+    if (mode === 'upload') {
+      if (isPrepared) {
+        try {
+          if (video.ended) await seekVideoTo(video, 0);
+          await video.play();
+          setRunning(true);
+        } catch (playError) {
+          setError(playError.message);
+        }
+        return;
+      }
+      setFrameCount(0);
+      setLastFrameSeconds(0);
+      setModelVersion('');
+      setRunning(true);
+      setIsAnalyzing(true);
+      try {
+        if (video.readyState < 2) {
+          await new Promise((resolve, reject) => {
+            video.addEventListener('loadeddata', resolve, { once: true });
+            video.addEventListener('error', () => reject(new Error('Could not load this video.')), { once: true });
+          });
+        }
+        await analyzeUploadedVideo(video, session);
+      } catch (loadError) {
+        if (sessionRef.current === session) {
+          setError(loadError.message);
+          setRunning(false);
+          setIsAnalyzing(false);
+        }
+      }
+      return;
+    }
+
+    setFrameCount(0);
+    setLastFrameSeconds(0);
+    setModelVersion('');
+    await startLiveTracking(video, session);
+  };
+
+  return (
+    <section className="panel tracking-panel" ref={panelRef}>
+      <div className="section-heading">
+        <div><h3>Track detections across frames</h3><p className="muted">Temporary track IDs follow animals, people, and vehicles; they do not identify anyone.</p></div>
+      </div>
+      <div className="tracking-modes" role="group" aria-label="Video source">
+        <button type="button" className={mode === 'upload' ? 'selected' : ''} aria-pressed={mode === 'upload'} disabled={running} onClick={() => { stopTracking(); setMode('upload'); }}>
+          <Video size={16}/> Upload video
+        </button>
+        <button type="button" className={mode === 'live' ? 'selected' : ''} aria-pressed={mode === 'live'} disabled={running} onClick={() => { stopTracking(); setMode('live'); }}>
+          <Camera size={16}/> Live camera
+        </button>
+      </div>
+      {mode === 'upload' && <label className="tracking-file">
+        <Upload size={18}/>
+        <span>{videoFile ? videoFile.name : 'Choose a video clip (MP4, WebM, or another browser-supported format)'}</span>
+        <input type="file" accept="video/*" disabled={running} onChange={(event) => {
+          setVideoFile(event.target.files?.[0] || null);
+          setDetections([]);
+          setPreparedFrames([]);
+          setIsPrepared(false);
+          setFrameCount(0);
+          setAnalysisProgress({ completed: 0, total: 0 });
+          setError('');
+        }}/>
+      </label>}
+      <div
+        className="tracking-stage"
+        style={{ aspectRatio, width: stageSize.width, height: stageSize.height }}
+      >
+        {(mode === 'live' || videoUrl)
+          ? <video
+              ref={videoRef}
+              src={mode === 'upload' ? videoUrl : undefined}
+              autoPlay={mode === 'live'}
+              muted
+              playsInline
+              controls={mode === 'upload' && isPrepared}
+              style={{ visibility: isAnalyzing ? 'hidden' : 'visible' }}
+              onPlay={() => { if (mode === 'upload' && isPrepared) setRunning(true); }}
+              onPause={(event) => {
+                if (mode === 'upload' && isPrepared && !event.currentTarget.ended) setRunning(false);
+              }}
+              onEnded={() => { if (mode === 'upload') setRunning(false); }}
+              onLoadedMetadata={(event) => {
+                const { videoWidth, videoHeight } = event.currentTarget;
+                if (videoWidth && videoHeight) setAspectRatio(`${videoWidth} / ${videoHeight}`);
+              }}
+            />
+          : <div className="tracking-empty"><Video size={28}/><span>Choose a clip or switch to live camera to start tracking.</span></div>}
+        {isAnalyzing && <div className="tracking-analysis" role="status">
+          <strong>Preparing tracked playback</strong>
+          <span>Detecting objects and identifying animals in the video.</span>
+          <div className="tracking-progress"><span style={{
+            width: `${analysisProgress.total ? (analysisProgress.completed / analysisProgress.total) * 100 : 0}%`
+          }}/></div>
+          <small>Playback starts when analysis is complete. Longer videos take more time.</small>
+        </div>}
+        {detections.map((detection) => {
+          const [x, y, width, height] = detection.bbox || [];
+          if (![x, y, width, height].every(Number.isFinite)) return null;
+          const classification = detection.classification?.name;
+          const label = detection.category === 'animal' && classification
+            ? formatTaxonName(classification)
+            : detection.category || 'Object';
+          return <div
+            className="tracking-box"
+            key={detection.track_id}
+            ref={(element) => {
+              if (element) trackingBoxRefs.current.set(detection.track_id, element);
+              else trackingBoxRefs.current.delete(detection.track_id);
+            }}
+            style={{ left: `${x * 100}%`, top: `${y * 100}%`, width: `${width * 100}%`, height: `${height * 100}%` }}
+          ><span>#{detection.track_id} · {label}</span></div>;
+        })}
+      </div>
+      <div className="tracking-controls">
+        <p>{running
+          ? isAnalyzing
+            ? `Analyzing video · frame ${analysisProgress.completed} of ${analysisProgress.total}`
+            : mode === 'upload'
+              ? `Playing analyzed video · ${frameCount} frames prepared`
+              : `Tracking · ${frameCount} frames · last detection ${lastFrameSeconds.toFixed(1)}s${modelVersion ? ` · ${modelVersion}` : ''}`
+          : mode === 'upload' && isPrepared
+            ? `Analysis complete · ${frameCount} frames prepared. Play to view tracked detections.`
+            : 'Video plays at its native frame rate; detector sampling is limited by model speed.'}</p>
+        {running
+          ? <button className="primary" type="button" onClick={stopTracking}>{isAnalyzing ? 'Cancel analysis' : 'Stop tracking'} <Square size={15}/></button>
+          : <button className="primary" type="button" disabled={mode === 'upload' && (!videoFile || !videoUrl)} onClick={startTracking}>
+              {mode === 'upload' && isPrepared ? 'Play tracked video' : 'Start tracking'} <Play size={16}/>
+            </button>}
+      </div>
+      {error && <div className="error tracking-error" role="alert">{error}</div>}
+      <p className="tracking-privacy">Uploaded clips are analyzed locally one frame per second before playback; sampled frames are deleted after processing. Animal names are model predictions and may be uncertain. Camera mode analyzes online and may be slower.</p>
+    </section>
+  );
+}
+
+function seekVideoTo(video, time) {
+  if (!video.seeking && Math.abs(video.currentTime - time) < 0.02) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('error', onError);
+    };
+    const onSeeked = () => { cleanup(); resolve(); };
+    const onError = () => { cleanup(); reject(new Error('Could not seek in this video.')); };
+    video.addEventListener('seeked', onSeeked, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    video.currentTime = time;
+  });
+}
+
+function attachTrackIds(detections, tracksRef, nextTrackIdRef, sampleTime) {
+  const previous = tracksRef.current;
+  const matched = new Set();
+  const currentTracks = [];
+  const trackedDetections = detections.map((detection) => {
+    const bbox = detection.bbox;
+    if (!bbox || bbox.length !== 4) {
+      return {
+        ...detection,
+        track_id: nextTrackIdRef.current++,
+        sample_time: sampleTime,
+        track_velocity: [0, 0, 0, 0]
+      };
+    }
+    const [x, y, width, height] = bbox;
+    const centerX = x + width / 2;
+    const centerY = y + height / 2;
+    const candidates = previous.map((track) => {
+      if (
+        track.category !== detection.category ||
+        matched.has(track.id) ||
+        sampleTime - track.sample_time > 10
+      ) return null;
+      const [oldX, oldY, oldWidth, oldHeight] = track.bbox;
+      const intersectionWidth = Math.max(0, Math.min(x + width, oldX + oldWidth) - Math.max(x, oldX));
+      const intersectionHeight = Math.max(0, Math.min(y + height, oldY + oldHeight) - Math.max(y, oldY));
+      const intersection = intersectionWidth * intersectionHeight;
+      const union = width * height + oldWidth * oldHeight - intersection;
+      const iou = union > 0 ? intersection / union : 0;
+      const distance = Math.hypot(centerX - (oldX + oldWidth / 2), centerY - (oldY + oldHeight / 2));
+      const maxDistance = Math.min(0.4, 0.12 + (sampleTime - track.sample_time) * 0.04);
+      return iou >= 0.05 || distance <= maxDistance
+        ? { track, score: iou + Math.max(0, maxDistance - distance) }
+        : null;
+    }).filter(Boolean).sort((a, b) => b.score - a.score);
+    const existing = candidates[0]?.track;
+    const id = existing ? existing.id : nextTrackIdRef.current++;
+    if (existing) matched.add(id);
+    const elapsed = existing ? Math.max(0.1, sampleTime - existing.sample_time) : 1;
+    const velocity = bbox.map((value, index) => {
+      if (!existing || index > 1) return 0;
+      const change = (value - existing.bbox[index]) / elapsed;
+      return Math.max(-0.2, Math.min(0.2, change));
+    });
+    const track = { id, category: detection.category, bbox, sample_time: sampleTime };
+    currentTracks.push(track);
+    return {
+      ...detection,
+      track_id: id,
+      sample_time: sampleTime,
+      track_velocity: velocity
+    };
+  });
+  tracksRef.current = currentTracks;
+  return trackedDetections;
 }
 
 function ScanActivityChart({ days }) {

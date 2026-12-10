@@ -22,6 +22,7 @@ SPECIESNET_MODEL_NAME = os.getenv(
     "kaggle:google/speciesnet/pyTorch/v4.0.3a/1",
 )
 MAX_MB = int(os.getenv("MAX_CONTENT_LENGTH_MB", "150"))
+TRACKING_MIN_CONFIDENCE = 0.2
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 for directory in (UPLOADS, OUTPUTS):
@@ -32,6 +33,7 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 CORS(app)
 
 speciesnet_model = None
+speciesnet_detector = None
 model_lock = threading.Lock()
 inference_lock = threading.Lock()
 
@@ -92,6 +94,27 @@ def get_speciesnet_model():
                 multiprocessing=False,
             )
     return speciesnet_model
+
+
+def get_speciesnet_detector():
+    global speciesnet_detector
+    if speciesnet_model is not None:
+        return speciesnet_model
+    if speciesnet_detector is not None:
+        return speciesnet_detector
+    with model_lock:
+        if speciesnet_model is not None:
+            return speciesnet_model
+        if speciesnet_detector is None:
+            from speciesnet import SpeciesNet
+
+            app.logger.info("Loading SpeciesNet detector %s", SPECIESNET_MODEL_NAME)
+            speciesnet_detector = SpeciesNet(
+                SPECIESNET_MODEL_NAME,
+                components="detector",
+                multiprocessing=False,
+            )
+    return speciesnet_detector
 
 
 def display_taxon(taxon):
@@ -284,6 +307,7 @@ def health():
     return jsonify(
         status="ok",
         model_loaded=speciesnet_model is not None,
+        detector_loaded=speciesnet_model is not None or speciesnet_detector is not None,
         model_name=SPECIESNET_MODEL_NAME,
     )
 
@@ -321,7 +345,7 @@ def identify_species():
 
     try:
         with inference_lock:
-            predictor = get_speciesnet_model()
+            predictor = get_speciesnet_detector()
             predictions = predictor.predict(
                 filepaths=[str(saved_path)],
                 country=country,
@@ -385,6 +409,61 @@ def identify_species():
     except Exception as exc:
         app.logger.exception("SpeciesNet inference failed")
         return jsonify(error="Species identification failed", details=str(exc)), 500
+
+
+@app.post("/api/species/frame")
+def detect_frame():
+    if "file" not in request.files:
+        return jsonify(error="Attach a frame image in the 'file' field"), 400
+    uploaded = request.files["file"]
+    if not uploaded.filename:
+        return jsonify(error="No filename provided"), 400
+
+    filename = secure_filename(uploaded.filename)
+    if not filename or Path(filename).suffix.lower() not in IMAGE_EXTENSIONS:
+        return jsonify(error="The frame must be a supported image"), 400
+
+    frame_path = UPLOADS / f"{uuid.uuid4().hex}_{filename}"
+    try:
+        uploaded.save(frame_path)
+        if cv2.imread(str(frame_path)) is None:
+            return jsonify(error="The frame could not be decoded as an image"), 400
+
+        identify_animals = request.form.get("identify_animals") == "true"
+        with inference_lock:
+            if identify_animals:
+                predictor = get_speciesnet_model()
+                predictions = predictor.predict(
+                    filepaths=[str(frame_path)],
+                    run_mode="single_thread",
+                    progress_bars=False,
+                    max_classifications_per_detection=3,
+                )
+            else:
+                predictor = get_speciesnet_detector()
+                predictions = predictor.detect(
+                    filepaths=[str(frame_path)],
+                    run_mode="multi_thread",
+                    progress_bars=False,
+                )
+        if not predictions or not predictions.get("predictions"):
+            raise RuntimeError("SpeciesNet returned no prediction for the frame")
+
+        prediction = predictions["predictions"][0]
+        detections = [
+            detection
+            for detection in format_detections(prediction)
+            if (detection.get("confidence") or 0) >= TRACKING_MIN_CONFIDENCE
+        ]
+        return jsonify(
+            detections=detections,
+            model_version=prediction.get("model_version"),
+        )
+    except Exception as exc:
+        app.logger.exception("Video frame detection failed")
+        return jsonify(error="Frame detection failed", details=str(exc)), 500
+    finally:
+        frame_path.unlink(missing_ok=True)
 
 
 @app.get("/api/history")
