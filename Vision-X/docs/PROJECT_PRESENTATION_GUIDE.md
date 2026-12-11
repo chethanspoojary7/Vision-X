@@ -1,5 +1,8 @@
 # Vision X: Project Presentation Guide
 
+**Presented by: Chethan.s**  
+**Department: MCPAI**
+
 ## 1. The project in one sentence
 
 Vision X helps a person review camera-trap photos by locating animals, suggesting their likely taxonomic identity, and showing the results on the image.
@@ -17,8 +20,9 @@ It does not replace a wildlife expert. Predictions should be checked before bein
 - Optionally provide the country where the photo was captured.
 - View detected animals, predicted taxa, confidence scores, and an annotated image.
 - Reopen recent scans and their saved results.
+- Upload and track uploaded video clips or start live-camera tracking.
 
-The app currently handles individual still images, not video or bulk folders.
+Still-image scans are saved to local history. Uploaded-video and live-camera tracking frames are processed for playback and are not saved to scan history.
 
 ## 4. How an image is processed
 
